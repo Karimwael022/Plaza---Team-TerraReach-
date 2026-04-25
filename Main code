@@ -1,0 +1,632 @@
+// ── Libraries ────────────────────────────────────────────────
+#include <Wire.h>
+#include <Adafruit_PWMServoDriver.h>
+#include <BluetoothSerial.h>
+#include <BlynkSimpleEsp32.h>
+
+#if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
+  #error "Bluetooth is not enabled. Reconfigure ESP-IDF menuconfig."
+#endif
+
+// Forward declarations — stops Arduino IDE's auto-prototype scan
+// from failing when it sees these types in function signatures
+struct MotorDef;
+struct SensorISR;
+
+// ════════════════════════════════════════════════════════════
+// Blynk config
+// ════════════════════════════════════════════════════════════
+
+#define BLYNK_TEMPLATE_ID "your template id"
+#define BLYNK_TEMPLATE_NAME "template name"
+#define BLYNK_AUTH_TOKEN "auth token"
+
+char ssid[] = "your wifi name";
+char pass[] = "your wifi pass";
+
+//════════════════════════════════════════════════════════════
+// Mode setup
+//════════════════════════════════════════════════════════════
+
+enum RobotMode     { MODE_MANUAL, MODE_AUTONOMOUS };
+enum ManualSubMode { SUB_DRIVE, SUB_ARM };
+enum AvoidState    { AV_FORWARD, AV_REVERSE, AV_TURN_LEFT, AV_TURN_RIGHT };
+
+RobotMode currentMode = MODE_MANUAL;
+ManualSubMode manualSubMode = SUB_DRIVE;
+AvoidState avoidState = AV_FORWARD;
+uint8_t motorSpeed = 255;  
+
+//════════════════════════════════════════════════════════════
+// Blynk setup
+//════════════════════════════════════════════════════════════
+int autoswitch = 0; 
+BLYNK_WRITE(V0) {
+  autoswitch = param.asInt();
+  if(autoswitch == 1) {
+    currentMode = MODE_AUTONOMOUS;
+    Serial.println("Auto Mode ON from Blynk");
+  } else {
+    currentMode = MODE_MANUAL;
+    motorsStop();
+    Serial.println("Auto Mode OFF from Blynk");
+  }
+}
+// 1. motor speed
+BLYNK_WRITE(V1) {
+  motorSpeed = param.asInt();
+}
+
+// 2. manual control
+BLYNK_WRITE(V2) {
+  int action = param.asInt(); 
+  if (currentMode == MODE_AUTONOMOUS) return;
+
+  switch(action) {
+    case 1: motorsForward(motorSpeed); break;  
+    case 2: motorsReverse(motorSpeed); break;  
+    case 3: motorsTurnLeft(motorSpeed); break; 
+    case 4: motorsTurnRight(motorSpeed); break;
+    default: motorsStop(); break;            
+}
+
+// 3. base servo control
+BLYNK_WRITE(V3) {
+  setServoAngle(0, param.asInt()); // Servo 0
+}
+
+// 4. arm angel control
+BLYNK_WRITE(V4) {
+  setServoAngle(1, param.asInt()); // Servo 1
+}
+
+// 5. griper control
+BLYNK_WRITE(V5) {
+  setServoAngle(3, param.asInt()); // Servo 3
+}
+
+
+
+// ════════════════════════════════════════════════════════════
+//  SECTION 1 — PIN DEFINITIONS
+// ════════════════════════════════════════════════════════════
+
+#define I2C_SDA   21
+#define I2C_SCL   22
+
+// --- ULTRASONIC SENSORS ---
+#define FRONT_TRIG  5
+#define FRONT_ECHO  18
+#define LEFT_TRIG   19
+#define LEFT_ECHO   23
+#define RIGHT_TRIG  17
+#define RIGHT_ECHO  16
+
+// --- MOTORS (2-wheel drive, L298N or similar) ---
+// Left motor
+#define RL_IN1   12
+#define RL_IN2   14
+#define RL_EN    13
+// Right motor
+#define RR_IN1   27
+#define RR_IN2   26
+#define RR_EN    25
+// Front-left and front-right reuse the same sides (2-wheel robot)
+#define FL_IN1   12
+#define FL_IN2   14
+#define FL_EN    13
+#define FR_IN1   27
+#define FR_IN2   26
+#define FR_EN    25
+
+#define PWM_FREQ    5000
+#define PWM_RES     8
+
+// ════════════════════════════════════════════════════════════
+//  SECTION 2 — SERVO CONFIGURATION (Direct GPIO, no PCA9685)
+// ════════════════════════════════════════════════════════════
+
+// NOTE: Servos are now driven directly from ESP32 GPIO pins.
+// Power servos from your 7V rail with a common ground to ESP32.
+#define PIN_SERVO_BASE      32
+#define PIN_SERVO_SHOULDER  33   // Use the 25 kg.cm servo here
+#define PIN_SERVO_ELBOW      2
+#define PIN_SERVO_GRIPPER    4
+
+// PCA9685 parameters kept for driver compatibility (addr unused if no PCA9685)
+#define PCA9685_OSC_FREQ   27000000UL
+#define PCA9685_I2C_ADDR   0x40
+#define SERVO_MIN_US   500
+#define SERVO_MAX_US   2500
+#define SERVO_FREQ_HZ  50
+#define NUM_SERVOS     4
+#define SERVO_PARK_DEG 90
+
+// Precomputed tick bounds for degreesToTick()
+constexpr uint16_t TICK_MIN = (uint16_t)(SERVO_MIN_US * (PCA9685_OSC_FREQ / 4096UL) / 1000000UL);
+constexpr uint16_t TICK_MAX = (uint16_t)(SERVO_MAX_US * (PCA9685_OSC_FREQ / 4096UL) / 1000000UL);
+
+#define ARM_STEP_COARSE  30
+#define ARM_STEP_FINE     1
+
+#define SERVO_PITCH  0   // Base      (PIN_SERVO_BASE)
+#define SERVO_YAW    1   // Shoulder  (PIN_SERVO_SHOULDER)
+
+// ════════════════════════════════════════════════════════════
+//  SECTION 3 — OBSTACLE AVOIDANCE PARAMETERS
+// ════════════════════════════════════════════════════════════
+
+#define OBS_STOP_CM       7
+#define OBS_WARN_CM       15
+#define OBS_SIDE_MIN_CM   5
+#define MEASURE_INTERVAL  80
+
+#define TURN_BASE_MS         500
+#define TURN_REFERENCE_SPEED 180
+#define REVERSE_MS           400
+
+// ════════════════════════════════════════════════════════════
+//  SECTION 4 — BLUETOOTH CONFIGURATION
+// ════════════════════════════════════════════════════════════
+
+#define BT_DEVICE_NAME     "ESP32_RCRobot"
+
+// ════════════════════════════════════════════════════════════
+//  SECTION 5 — INTERRUPT-DRIVEN ULTRASONIC SENSOR ENGINE
+// ════════════════════════════════════════════════════════════
+
+struct SensorISR {
+  volatile unsigned long riseUs;
+  volatile unsigned long fallUs;
+  volatile bool          ready;
+  volatile bool          timeout;
+  uint8_t                trigPin;
+  uint8_t                echoPin;
+};
+
+static SensorISR sensors[3];
+
+#define MAKE_ISR(N) \
+  void IRAM_ATTR isr_echo##N() { \
+    if (digitalRead(sensors[N].echoPin) == HIGH) sensors[N].riseUs = micros(); \
+    else { sensors[N].fallUs = micros(); sensors[N].ready = true; } \
+  }
+MAKE_ISR(0) MAKE_ISR(1) MAKE_ISR(2)
+
+enum SensorPhase { SP_IDLE, SP_TRIG, SP_WAIT_ECHO, SP_NEXT };
+static SensorPhase   sensorPhase  = SP_IDLE;
+static uint8_t       sweepIdx     = 0;
+static float         sensorBuf[3][3];
+static unsigned long lastSweepMs  = 0;
+static unsigned long echoDeadline = 0;
+
+float distFront = 999.0f, distLeft = 999.0f, distRight = 999.0f;
+
+static float median3(float a, float b, float c) {
+  if (a > b) { float t = a; a = b; b = t; }
+  if (b > c) { float t = b; b = c; c = t; }
+  if (a > b) { float t = a; a = b; b = t; }
+  return b;
+}
+
+static float distFromISR(const SensorISR& s) {
+  unsigned long dur = (s.fallUs > s.riseUs) ? (s.fallUs - s.riseUs) : 0;
+  if (dur == 0 || dur > 25000) return 999.0f;
+  return (dur * 0.0343f) / 2.0f;
+}
+
+static void triggerSensor(uint8_t idx) {
+  SensorISR& s = sensors[idx];
+  s.ready = false; s.timeout = false; s.riseUs = 0; s.fallUs = 0;
+  digitalWrite(s.trigPin, LOW);  delayMicroseconds(2);
+  digitalWrite(s.trigPin, HIGH); delayMicroseconds(10);
+  digitalWrite(s.trigPin, LOW);
+  echoDeadline = millis() + 26;
+}
+
+void updateSensors() {
+  unsigned long now = millis();
+  uint8_t sIdx = sweepIdx % 3;
+  uint8_t pass = sweepIdx / 3;
+
+  switch (sensorPhase) {
+    case SP_IDLE:
+      if (now - lastSweepMs >= MEASURE_INTERVAL) {
+        sweepIdx = 0; sensorPhase = SP_TRIG;
+      }
+      break;
+    case SP_TRIG:
+      triggerSensor(sIdx);
+      sensorPhase = SP_WAIT_ECHO;
+      break;
+    case SP_WAIT_ECHO:
+      if (sensors[sIdx].ready) {
+        sensorBuf[sIdx][pass] = distFromISR(sensors[sIdx]);
+        sensorPhase = SP_NEXT;
+      } else if (now >= echoDeadline) {
+        sensorBuf[sIdx][pass] = 999.0f;
+        sensors[sIdx].timeout = true;
+        sensorPhase = SP_NEXT;
+      }
+      break;
+    case SP_NEXT:
+      sweepIdx++;
+      if (sweepIdx >= 9) {
+        distFront   = median3(sensorBuf[0][0], sensorBuf[0][1], sensorBuf[0][2]);
+        distLeft    = median3(sensorBuf[1][0], sensorBuf[1][1], sensorBuf[1][2]);
+        distRight   = median3(sensorBuf[2][0], sensorBuf[2][1], sensorBuf[2][2]);
+        lastSweepMs = now;
+        sensorPhase = SP_IDLE;
+      } else {
+        sensorPhase = SP_TRIG;
+      }
+      break;
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  SECTION 6 — MOTOR TABLE + HELPERS
+// ════════════════════════════════════════════════════════════
+
+struct MotorDef { uint8_t in1, in2, en; };
+static const MotorDef MOTORS[4] = {
+  { RL_IN1, RL_IN2, RL_EN },   // Rear-Left  = Left motor
+  { RR_IN1, RR_IN2, RR_EN },   // Rear-Right = Right motor
+  { FL_IN1, FL_IN2, FL_EN },   // Front-Left  (same as Left)
+  { FR_IN1, FR_IN2, FR_EN },   // Front-Right (same as Right)
+};
+
+void setMotor(const MotorDef& m, int8_t dir, uint8_t spd) {
+  if      (dir > 0) { digitalWrite(m.in1, HIGH); digitalWrite(m.in2, LOW);  }
+  else if (dir < 0) { digitalWrite(m.in1, LOW);  digitalWrite(m.in2, HIGH); }
+  else              { digitalWrite(m.in1, HIGH);  digitalWrite(m.in2, HIGH); }
+  ledcWrite(m.en, (dir == 0) ? 0 : spd);
+}
+
+void motorsSetAll(int8_t rl, int8_t rr, int8_t fl, int8_t fr, uint8_t spd) {
+  // For a 2-wheel robot FL/RL share the left channel, FR/RR share the right
+  setMotor(MOTORS[0], rl, spd);
+  setMotor(MOTORS[1], rr, spd);
+  // MOTORS[2] and [3] are identical pins — no duplicate ledcAttach needed;
+  // just drive them via the same EN pin already attached above.
+}
+
+void motorsStop()               { motorsSetAll( 0, 0, 0, 0, 0); }
+void motorsForward(uint8_t s)   { motorsSetAll(+1,+1,+1,+1, s); }
+void motorsReverse(uint8_t s)   { motorsSetAll(-1,-1,-1,-1, s); }
+void motorsTurnLeft(uint8_t s)  { motorsSetAll(-1,+1,-1,+1, s); }
+void motorsTurnRight(uint8_t s) { motorsSetAll(+1,-1,+1,-1, s); }
+
+// ════════════════════════════════════════════════════════════
+//  SECTION 7 — GLOBAL STATE
+// ════════════════════════════════════════════════════════════
+
+enum RobotMode     { MODE_MANUAL, MODE_AUTONOMOUS };
+enum ManualSubMode { SUB_DRIVE, SUB_ARM };
+enum AvoidState    { AV_FORWARD, AV_REVERSE, AV_TURN_LEFT, AV_TURN_RIGHT };
+
+RobotMode     currentMode    = MODE_MANUAL;
+ManualSubMode manualSubMode  = SUB_DRIVE;
+AvoidState    avoidState     = AV_FORWARD;
+unsigned long avoidStateMs   = 0;
+
+uint8_t motorSpeed   = 255;
+int     servoAngles[NUM_SERVOS];
+uint8_t activeServo  = 0;
+
+// Servo GPIO pin map (index matches servoAngles[])
+const uint8_t SERVO_PINS[NUM_SERVOS] = {
+  PIN_SERVO_BASE,
+  PIN_SERVO_SHOULDER,
+  PIN_SERVO_ELBOW,
+  PIN_SERVO_GRIPPER
+};
+
+Adafruit_PWMServoDriver pca9685 = Adafruit_PWMServoDriver(PCA9685_I2C_ADDR);
+BluetoothSerial SerialBT;
+
+// ════════════════════════════════════════════════════════════
+//  SECTION 8 — FORWARD DECLARATIONS
+// ════════════════════════════════════════════════════════════
+
+void motorsStop();
+void motorsForward(uint8_t spd);
+void motorsReverse(uint8_t spd);
+void motorsTurnLeft(uint8_t spd);
+void motorsTurnRight(uint8_t spd);
+void runAutonomous();
+void handleBtCommand(char cmd);
+void setServoAngle(uint8_t idx, int deg);
+void resetServos();
+void sendBtStatus();
+void sendSubModeNotice();
+
+// ════════════════════════════════════════════════════════════
+//  SECTION 9 — SETUP
+// ════════════════════════════════════════════════════════════
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println(F("[BOOT] ESP32 RC Robot starting..."));
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+
+  // ── Motors ────────────────────────────────────────────────
+  // Only attach unique EN pins (left=13, right=25)
+  pinMode(RL_IN1, OUTPUT); digitalWrite(RL_IN1, LOW);
+  pinMode(RL_IN2, OUTPUT); digitalWrite(RL_IN2, LOW);
+  ledcAttach(RL_EN, PWM_FREQ, PWM_RES);
+
+  pinMode(RR_IN1, OUTPUT); digitalWrite(RR_IN1, LOW);
+  pinMode(RR_IN2, OUTPUT); digitalWrite(RR_IN2, LOW);
+  ledcAttach(RR_EN, PWM_FREQ, PWM_RES);
+
+  motorsStop();
+  Serial.println(F("[OK]  Motor drivers initialised"));
+
+  // ── Servos (direct GPIO via ledc) ─────────────────────────
+  // Use ledc channels 2-5 for the four servo pins
+  const uint32_t SERVO_LEDC_FREQ = 50;  // 50 Hz
+  const uint8_t  SERVO_LEDC_RES  = 16;  // 16-bit for fine pulse control
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    ledcAttach(SERVO_PINS[i], SERVO_LEDC_FREQ, SERVO_LEDC_RES);
+  }
+  resetServos();
+  Serial.println(F("[OK]  Servos initialised (direct GPIO)"));
+
+  // ── Ultrasonic sensors ────────────────────────────────────
+  const uint8_t trigPins[] = { FRONT_TRIG, LEFT_TRIG,  RIGHT_TRIG };
+  const uint8_t echoPins[] = { FRONT_ECHO, LEFT_ECHO,  RIGHT_ECHO };
+  void (*isrFns[3])() = { isr_echo0, isr_echo1, isr_echo2 };
+  for (uint8_t i = 0; i < 3; i++) {
+    sensors[i] = { 0, 0, false, false, trigPins[i], echoPins[i] };
+    pinMode(trigPins[i], OUTPUT); digitalWrite(trigPins[i], LOW);
+    pinMode(echoPins[i], INPUT);
+    attachInterrupt(digitalPinToInterrupt(echoPins[i]), isrFns[i], CHANGE);
+  }
+  Serial.println(F("[OK]  Ultrasonic sensors initialised (interrupt-driven)"));
+
+  if (!SerialBT.begin(BT_DEVICE_NAME)) {
+    Serial.println(F("[ERR] Bluetooth init failed! Halting."));
+    while (true) { delay(1000); }
+  }
+  Serial.printf("[OK]  Bluetooth started as \"%s\"\n", BT_DEVICE_NAME);
+
+  Serial.println(F("[READY] M=toggle DRIVE/ARM  X=autonomous  W/S=pitch  A/D=yaw"));
+  Serial.println(F("         0-3=select servo  U/J=fine trim  Q=stop/center  ?=status"));
+}
+
+// ════════════════════════════════════════════════════════════
+//  SECTION 10 — MAIN LOOP
+// ════════════════════════════════════════════════════════════
+
+void loop() {
+  Blynk.run();
+  while (SerialBT.available()) {
+    char c = (char)SerialBT.read();
+    if (c < 0x20 && c != '\n' && c != '\r') continue;
+    c = toupper((unsigned char)c);
+    handleBtCommand(c);
+  }
+
+  updateSensors();
+
+  if (currentMode == MODE_AUTONOMOUS) runAutonomous();
+}
+
+// ════════════════════════════════════════════════════════════
+//  SECTION 11 — BLUETOOTH COMMAND HANDLER
+// ════════════════════════════════════════════════════════════
+
+void handleBtCommand(char cmd) {
+
+  switch (cmd) {
+    case '+':
+      motorSpeed = (uint8_t)min((int)motorSpeed + 15, 255);
+      SerialBT.printf("SPD:%d\n", motorSpeed);
+      return;
+    case '-':
+      motorSpeed = (uint8_t)max((int)motorSpeed - 15, 50);
+      SerialBT.printf("SPD:%d\n", motorSpeed);
+      return;
+    case '0': case '1': case '2': case '3':
+      activeServo = cmd - '0';
+      SerialBT.printf("SERVO_SEL:%d @ %d deg\n", activeServo, servoAngles[activeServo]);
+      return;
+    case 'R':
+      resetServos();
+      SerialBT.println(F("SERVOS:RESET"));
+      return;
+    case '?':
+      sendBtStatus();
+      return;
+    default:
+      break;
+  }
+
+  if (cmd == 'X') {
+    if (currentMode == MODE_AUTONOMOUS) {
+      currentMode = MODE_MANUAL;
+      motorsStop();
+      SerialBT.println(F("MODE:MANUAL"));
+      sendSubModeNotice();
+      Serial.println(F("[MODE] Manual"));
+    } else {
+      motorsStop();
+      currentMode  = MODE_AUTONOMOUS;
+      avoidState   = AV_FORWARD;
+      avoidStateMs = millis();
+      SerialBT.println(F("MODE:AUTO"));
+      Serial.println(F("[MODE] Autonomous"));
+    }
+    return;
+  }
+
+  if (cmd == 'M') {
+    if (currentMode == MODE_AUTONOMOUS) return;
+    motorsStop();
+    manualSubMode = (manualSubMode == SUB_DRIVE) ? SUB_ARM : SUB_DRIVE;
+    sendSubModeNotice();
+    return;
+  }
+
+  if (currentMode == MODE_AUTONOMOUS) return;
+
+  if (cmd == 'U' || cmd == 'J') {
+    int delta = (cmd == 'U') ? +ARM_STEP_FINE : -ARM_STEP_FINE;
+    setServoAngle(activeServo, servoAngles[activeServo] + delta);
+    SerialBT.printf("SERVO:%d @ %d\n", activeServo, servoAngles[activeServo]);
+    return;
+  }
+
+  if (manualSubMode == SUB_DRIVE) {
+    switch (cmd) {
+      
+      case 'F': motorsForward(motorSpeed);   break;
+      case 'B': motorsReverse(motorSpeed);   break;
+      case 'L': motorsTurnLeft(motorSpeed);  break;
+      case 'R': motorsTurnRight(motorSpeed); break;
+      case 'V': motorsStop();                break;
+      default:  break;
+    }
+    return;
+  }
+
+  if (manualSubMode == SUB_ARM) {
+    uint8_t servoIdx;
+    int     delta;
+    switch (cmd) {
+        case '1': setServoAngle(0, servoAngles[0] + 15); break;
+        case 'k': setServoAngle(0, servoAngles[0] - 15); break;
+
+        case '3': setServoAngle(1, servoAngles[1] + 15); break;
+        case 'q': setServoAngle(1, servoAngles[1] - 15); break;
+
+        case 'w': setServoAngle(2, servoAngles[2] + 15); break;
+        case 'u': setServoAngle(2, servoAngles[2] - 15); break;
+
+        case 'n': setServoAngle(3, servoAngles[3] + 15); break;
+        case 'p': setServoAngle(3, servoAngles[3] - 15); break;
+        setServoAngle(SERVO_PITCH, SERVO_PARK_DEG);
+        setServoAngle(SERVO_YAW,   SERVO_PARK_DEG);
+        SerialBT.println(F("ARM:CENTERED"));
+        return;
+      default: return;
+    }
+    setServoAngle(servoIdx, servoAngles[servoIdx] + delta);
+    SerialBT.printf("SERVO:%d @ %d\n", servoIdx, servoAngles[servoIdx]);
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  SECTION 12 — AUTONOMOUS OBSTACLE AVOIDANCE
+// ════════════════════════════════════════════════════════════
+
+static unsigned long turnDurationMs() {
+  unsigned long ms = (unsigned long)(TURN_BASE_MS) * TURN_REFERENCE_SPEED / max((int)motorSpeed, 1);
+  return constrain(ms, 250UL, 1200UL);
+}
+
+void runAutonomous() {
+    unsigned long now = millis();
+    switch (avoidState) {
+
+      case AV_FORWARD:
+        if (distFront < OBS_STOP_CM) {
+          motorsStop();
+          if (now - avoidStateMs >= 150) {
+            avoidState = AV_REVERSE;
+            avoidStateMs = now;
+            motorsReverse(motorSpeed);
+            Serial.printf("[AUTO] Obstacle @ %.1f cm — reversing\n", distFront);
+          }
+        } else if (distFront < OBS_WARN_CM) {
+          float fraction = (distFront - OBS_STOP_CM) / (float)(OBS_WARN_CM - OBS_STOP_CM);
+          uint8_t slowSpd = (uint8_t)(motorSpeed * (0.4f + 0.6f * fraction));
+          motorsForward(slowSpd);
+        } else {
+          if (avoidState == AV_FORWARD) avoidStateMs = now;
+          motorsForward(motorSpeed);
+        }
+        break;
+
+      case AV_REVERSE:
+        if (now - avoidStateMs >= REVERSE_MS) {
+          motorsStop();
+          bool goLeft  = (distLeft >= distRight) && (distLeft  >= OBS_SIDE_MIN_CM);
+          bool goRight = !goLeft                 && (distRight >= OBS_SIDE_MIN_CM);
+          if (goLeft) {
+            avoidState = AV_TURN_LEFT;  motorsTurnLeft(motorSpeed);
+            Serial.println(F("[AUTO] Turning LEFT"));
+          } else if (goRight) {
+            avoidState = AV_TURN_RIGHT; motorsTurnRight(motorSpeed);
+            Serial.println(F("[AUTO] Turning RIGHT"));
+          } else {
+            Serial.println(F("[AUTO] Both sides blocked — reversing more"));
+            motorsReverse(motorSpeed);
+          }
+          avoidStateMs = now;
+        }
+        break;
+
+      case AV_TURN_LEFT:
+      case AV_TURN_RIGHT:
+        if (now - avoidStateMs >= turnDurationMs()) {
+          if (distFront > OBS_WARN_CM) { motorsStop(); avoidState = AV_FORWARD; }
+          else { avoidStateMs = now; }
+        }
+        break;
+    }
+  }
+// ════════════════════════════════════════════════════════════
+//  SECTION 13 — SERVO CONTROL (Direct GPIO via ledc)
+// ════════════════════════════════════════════════════════════
+
+// Converts degrees to a 16-bit ledc duty for 50 Hz PWM
+// At 16-bit resolution: period = 65536 ticks = 20 ms
+// pulse_us → duty = pulse_us / 20000 * 65536
+uint32_t degreesToDuty16(int deg) {
+  deg = constrain(deg, 0, 180);
+  uint32_t pulseUs = map(deg, 0, 180, SERVO_MIN_US, SERVO_MAX_US);
+  return (pulseUs * 65536UL) / 20000UL;
+}
+
+void setServoAngle(uint8_t idx, int deg) {
+  if (idx >= NUM_SERVOS) return;
+  deg = constrain(deg, 0, 180);
+  servoAngles[idx] = deg;
+  ledcWrite(SERVO_PINS[idx], degreesToDuty16(deg));
+}
+
+void resetServos() {
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) setServoAngle(i, SERVO_PARK_DEG);
+}
+
+// ════════════════════════════════════════════════════════════
+//  SECTION 14 — STATUS / NOTIFICATIONS
+// ════════════════════════════════════════════════════════════
+
+void sendSubModeNotice() {
+  if (manualSubMode == SUB_DRIVE) {
+    SerialBT.printf("SUBMODE:DRIVE|ActiveServo:%d\n", activeServo);
+    Serial.println(F("[SUB]  Drive"));
+  } else {
+    SerialBT.printf("SUBMODE:ARM|Pitch(S0):%d|Yaw(S1):%d|ActiveServo:%d\n",
+                    servoAngles[SERVO_PITCH], servoAngles[SERVO_YAW], activeServo);
+    Serial.println(F("[SUB]  Arm"));
+  }
+}
+
+void sendBtStatus() {
+  SerialBT.printf(
+    "STATUS|Mode:%s|Sub:%s|Spd:%d|ActiveServo:%d|"
+    "F:%.1f|L:%.1f|R:%.1f|"
+    "S0:%d|S1:%d|S2:%d|S3:%d\n",
+    (currentMode == MODE_AUTONOMOUS) ? "AUTO" : "MANUAL",
+    (manualSubMode == SUB_DRIVE)     ? "DRIVE" : "ARM",
+    motorSpeed, activeServo,
+    distFront, distLeft, distRight,
+    servoAngles[0], servoAngles[1], servoAngles[2], servoAngles[3]
+  );
+}
